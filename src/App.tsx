@@ -973,8 +973,10 @@ export default function App() {
     const tempPlan: LevelPlan[] = [];
     try {
       const validAssetPool = assets.filter(a => a.pieceSize === 4 || a.pieceSize === 6);
+      
       // 核心原则：同一图片永不重复 (Physical Filter)
-      let availablePool = [...validAssetPool];
+      // 在处理前随机洗牌，确保完全不受原文件名顺序的影响
+      let availablePool = [...validAssetPool].sort(() => Math.random() - 0.5);
       
       // Goal: Use all UNIQUE assets
       const levelsToGenerate = availablePool.length;
