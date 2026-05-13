@@ -56,6 +56,8 @@ const INITIAL_TAG_MAP: Record<string, string> = {
   "城市": "建筑",
   "风景": "自然景观",
   "肖像": "人物",
+  "人像": "人物",
+  "特写摄影": "人物",
   "美食": "食物",
   "冰淇淋": "食物",
   "甜品": "食物",
@@ -155,11 +157,9 @@ const learnFromMapping = (subCategory: string, fileName: string, tags: string[] 
   } catch (e) { console.error('Learning failed', e); }
 };
 
-const predictStyle = (fileName: string, tags: string[] = []): string | null => {
+const predictStyle = (fileName: string, weights: Record<string, Record<string, number>> | null, tags: string[] = []): string | null => {
   try {
-    const weightsRaw = localStorage.getItem(KEYWORD_STYLE_KEY);
-    if (!weightsRaw) return null;
-    const weights: Record<string, Record<string, number>> = JSON.parse(weightsRaw);
+    if (!weights) return null;
     
     const cleanFn = fileName.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]/g, ' ');
     const keywords = new Set([...cleanFn.split(/\s+/), ...tags.map(t => t.toLowerCase())]);
@@ -514,7 +514,13 @@ export default function App() {
     "其他": 4
   });
 
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [importProgress, setImportProgress] = useState(0);
+
   const [labelDisplayLimit, setLabelDisplayLimit] = useState<number>(10);
+
+  const [visibleAssetsCount, setVisibleAssetsCount] = useState(50);
+  const [visiblePlanCount, setVisiblePlanCount] = useState(48);
 
   const allCategories = useMemo(() => [...Object.keys(CATEGORY_MAP), ...customCategories], [customCategories]);
 
@@ -706,181 +712,187 @@ export default function App() {
     const selectedFiles = shuffledFiles.slice(0, batch.limit);
     const metaMap = (batch as any).metaMap || {};
     
-    // Load local history for smarter recognition
+    // Load local history for smarter recognition - READ ONCE
     const historyRaw = localStorage.getItem(HISTORY_KEY);
     const history: Record<string, AssetHistory> = historyRaw ? JSON.parse(historyRaw) : {};
 
+    const weightsRaw = localStorage.getItem(KEYWORD_STYLE_KEY);
+    const styleWeights: Record<string, Record<string, number>> | null = weightsRaw ? JSON.parse(weightsRaw) : null;
+
     const detectedStyles = new Set<string>();
-    
-    const newAssets: Asset[] = await Promise.all(selectedFiles.map(async file => {
-      const fileName = file.name;
-      const fileSize = file.size;
-      const historyKey = `${fileName}_${fileSize}`;
-      const lastDotIndex = fileName.lastIndexOf('.');
-      const baseName = lastDotIndex > 0 ? fileName.substring(0, lastDotIndex) : fileName;
-      const baseMatchKey = baseName.toLowerCase().trim();
-      const fullPath = (file as any).webkitRelativePath || file.name;
+    const CHUNK_SIZE = 20;
+    const importedAssets: Asset[] = [];
 
-      // 1. First priority: Local persistence history
-      const savedMeta = history[historyKey];
+    setIsProcessing(true);
+    setImportProgress(0);
 
-      const meta = metaMap[baseMatchKey];
-      let matchingMeta = meta;
-      let pieceSize: 4 | 6 = 4;
-      let difficulty: string | undefined = savedMeta?.difficulty;
-      let category: string | undefined = savedMeta?.category;
-      let subCategory: string | undefined = savedMeta?.subCategory;
-      let saturation: string | undefined = savedMeta?.saturation;
-      let hasAutoMeta = !!savedMeta;
+    for (let i = 0; i < selectedFiles.length; i += CHUNK_SIZE) {
+      const chunk = selectedFiles.slice(i, i + CHUNK_SIZE);
+      const chunkAssets = await Promise.all(chunk.map(async file => {
+        // ... (rest of the mapping logic remains same)
+        const fileName = file.name;
+        const fileSize = file.size;
+        const historyKey = `${fileName}_${fileSize}`;
+        const lastDotIndex = fileName.lastIndexOf('.');
+        const baseName = lastDotIndex > 0 ? fileName.substring(0, lastDotIndex) : fileName;
+        const baseMatchKey = baseName.toLowerCase().trim();
+        const fullPath = (file as any).webkitRelativePath || file.name;
 
-      const tags: string[] = (meta as any)?.tags || [];
+        // 1. First priority: Local persistence history
+        const savedMeta = history[historyKey];
 
-      // 2. If no saved meta, try Smart Prediction (Learning from previous batches)
-      if (!savedMeta && !subCategory) {
-        const predicted = predictStyle(fileName, tags);
-        if (predicted) {
-          subCategory = predicted;
-          hasAutoMeta = true;
-          // If we predicted subCategory, we can often infer category too
-          if (INITIAL_TAG_MAP[subCategory]) category = INITIAL_TAG_MAP[subCategory];
-        }
-      }
+        const meta = metaMap[baseMatchKey];
+        let matchingMeta = meta;
+        let pieceSize: 4 | 6 = 4;
+        let difficulty: string | undefined = savedMeta?.difficulty;
+        let category: string | undefined = savedMeta?.category;
+        let subCategory: string | undefined = savedMeta?.subCategory;
+        let saturation: string | undefined = savedMeta?.saturation;
+        let hasAutoMeta = !!savedMeta;
 
-      // 强化版匹配逻辑：全字典扫描 (Only if no saved meta)
-      if (!savedMeta) {
-        if (!matchingMeta) {
-          const potentialMatches = Object.values(metaMap).filter((m: any) => {
-            const mSource = (m.source_filename || m.original_filename || m.filename || m.source || m.task_id || "").toLowerCase().trim();
-            const fName = file.name.toLowerCase().trim();
-            const cleanM = mSource.replace(/\.(png|jpg|jpeg|json)$/i, '');
-            const cleanF = fName.replace(/\.(png|jpg|jpeg|json)$/i, '');
-            return cleanM === cleanF || cleanM.includes(cleanF) || cleanF.includes(cleanM);
-          });
-          if (potentialMatches.length > 0) {
-            matchingMeta = potentialMatches[0];
+        const tags: string[] = (meta as any)?.tags || [];
+
+        // 2. If no saved meta, try Smart Prediction (Learning from previous batches)
+        if (!savedMeta && !subCategory) {
+          const predicted = predictStyle(fileName, styleWeights, tags);
+          if (predicted) {
+            subCategory = predicted;
+            hasAutoMeta = true;
+            if (INITIAL_TAG_MAP[subCategory]) category = INITIAL_TAG_MAP[subCategory];
           }
         }
 
-        if (matchingMeta) {
-          hasAutoMeta = true;
-          // 1. 切块数识别
-          if (matchingMeta.puzzle_grid_label) {
-            const match = matchingMeta.puzzle_grid_label.match(/(\d+)x/i);
-            if (match && parseInt(match[1]) === 6) pieceSize = 6;
-          }
-          // 2. 难度识别
-          if (matchingMeta.level_difficulty_label) {
-            const dl = matchingMeta.level_difficulty_label.toUpperCase();
-            if (dl.includes('HARD')) difficulty = '困难';
-            else if (dl.includes('EASY')) difficulty = '简单';
-            else difficulty = '普通';
-          } else if (matchingMeta.step_level) {
-            const lv = matchingMeta.step_level;
-            if (lv === '简单' || lv === 'easy') difficulty = '简单';
-            else if (lv === '困难' || lv === 'hard') difficulty = '困难';
-            else if (lv === '中等' || lv === 'medium' || lv === 'normal') difficulty = '中等';
-            else difficulty = '普通';
+        // 强化版匹配逻辑：全字典扫描 (Only if no saved meta)
+        if (!savedMeta) {
+          if (!matchingMeta) {
+            const potentialMatches = Object.values(metaMap).filter((m: any) => {
+              const mSource = (m.source_filename || m.original_filename || m.filename || m.source || m.task_id || "").toLowerCase().trim();
+              const fName = file.name.toLowerCase().trim();
+              const cleanM = mSource.replace(/\.(png|jpg|jpeg|json)$/i, '');
+              const cleanF = fName.replace(/\.(png|jpg|jpeg|json)$/i, '');
+              return cleanM === cleanF || cleanM.includes(cleanF) || cleanF.includes(cleanM);
+            });
+            if (potentialMatches.length > 0) {
+              matchingMeta = potentialMatches[0];
+            }
           }
 
-          // 3. 饱和度识别
-          if (matchingMeta.saturation_label) {
-            const sl = matchingMeta.saturation_label;
-            if (sl.includes('高')) saturation = '高';
-            else if (sl.includes('低')) saturation = '低';
-            else saturation = '中';
-          }
+          if (matchingMeta) {
+            hasAutoMeta = true;
+            if (matchingMeta.puzzle_grid_label) {
+              const match = matchingMeta.puzzle_grid_label.match(/(\d+)x/i);
+              if (match && parseInt(match[1]) === 6) pieceSize = 6;
+            }
+            if (matchingMeta.level_difficulty_label) {
+              const dl = matchingMeta.level_difficulty_label.toUpperCase();
+              if (dl.includes('HARD')) difficulty = '困难';
+              else if (dl.includes('EASY')) difficulty = '简单';
+              else difficulty = '普通';
+            } else if (matchingMeta.step_level) {
+              const lv = matchingMeta.step_level;
+              if (lv === '简单' || lv === 'easy') difficulty = '简单';
+              else if (lv === '困难' || lv === 'hard') difficulty = '困难';
+              else if (lv === '中等' || lv === 'medium' || lv === 'normal') difficulty = '中等';
+              else difficulty = '普通';
+            }
 
-          // 4. 品类与标签
-          const mTags: string[] = matchingMeta.tags || [];
-          const styleKeywords = ["摄影", "油画", "水彩", "3D", "动漫", "二次元", "极简", "像素", "写实", "中国风", "剪纸", "复古", "梦幻", "纪实", "特写", "特写摄影"];
-          const aiInfo = `${matchingMeta.ai_analysis?.description || ''} ${matchingMeta.ai_analysis?.style || ''}`.toLowerCase();
-          
-          if (!subCategory) {
-            subCategory = mTags.find(t => styleKeywords.some(s => t.includes(s)));
+            if (matchingMeta.saturation_label) {
+              const sl = matchingMeta.saturation_label;
+              if (sl.includes('高')) saturation = '高';
+              else if (sl.includes('低')) saturation = '低';
+              else saturation = '中';
+            }
+
+            const mTags: string[] = matchingMeta.tags || [];
+            const styleKeywords = ["摄影", "油画", "水彩", "3D", "动漫", "二次元", "极简", "像素", "写实", "中国风", "剪纸", "复古", "梦幻", "纪实", "特写", "特写摄影"];
+            const aiInfo = `${matchingMeta.ai_analysis?.description || ''} ${matchingMeta.ai_analysis?.style || ''}`.toLowerCase();
+            
             if (!subCategory) {
-              subCategory = styleKeywords.find(s => aiInfo.includes(s.toLowerCase()));
-            }
-          }
-          if (subCategory) detectedStyles.add(subCategory);
-
-          // 优先从元数据的大类字段识别
-          const metaCat = matchingMeta.category;
-          if (metaCat && !category) {
-            const foundKey = Object.keys(CATEGORY_MAP).find(k => 
-              k === metaCat || CATEGORY_MAP[k] === metaCat || metaCat.includes(k)
-            );
-            if (foundKey) category = foundKey;
-          }
-
-          // 如果没识别到，尝试从标签映射
-          if (!category && mTags.length > 0) {
-            for (const tag of mTags) {
-              if (INITIAL_TAG_MAP[tag]) {
-                category = INITIAL_TAG_MAP[tag];
-                break;
+              subCategory = mTags.find(t => styleKeywords.some(s => t.includes(s)));
+              if (!subCategory) {
+                subCategory = styleKeywords.find(s => aiInfo.includes(s.toLowerCase()));
               }
-              const matchedTag = Object.keys(INITIAL_TAG_MAP).find(k => tag.includes(k));
-              if (matchedTag) {
-                category = INITIAL_TAG_MAP[matchedTag];
-                break;
+            }
+            if (subCategory) detectedStyles.add(subCategory);
+
+            const metaCat = matchingMeta.category;
+            if (metaCat && !category) {
+              const foundKey = Object.keys(CATEGORY_MAP).find(k => 
+                k === metaCat || CATEGORY_MAP[k] === metaCat || metaCat.includes(k)
+              );
+              if (foundKey) category = foundKey;
+            }
+
+            if (!category && mTags.length > 0) {
+              for (const tag of mTags) {
+                if (INITIAL_TAG_MAP[tag]) {
+                  category = INITIAL_TAG_MAP[tag];
+                  break;
+                }
+                const matchedTag = Object.keys(INITIAL_TAG_MAP).find(k => tag.includes(k));
+                if (matchedTag) {
+                  category = INITIAL_TAG_MAP[matchedTag];
+                  break;
+                }
               }
             }
           }
         }
-      }
 
-      // NO META / FALLBACK SATURATION DETECTION
-      if (!saturation) {
-        saturation = await calculateImageSaturation(file);
-      }
+        if (!saturation) {
+          saturation = await calculateImageSaturation(file);
+        }
 
-      // 5. 路径兜底与 Mapping 反推
-      const fullPathLower = fullPath.toLowerCase();
-      const CATEGORY_KEYWORDS: Record<string, string[]> = {
-        "静物/物品": ["still_life", "object", "item", "still", "物品", "静物"],
-        "人文景观": ["humanities", "culture", "street", "human", "人文"],
-        "艺术/插画": ["art", "illustration", "painting", "draw", "艺术", "插图", "动漫", "二次元"],
-        "动物": ["animal", "pet", "dog", "cat", "bird", "动物", "宠物"],
-        "建筑": ["architecture", "building", "house", "city", "建筑"],
-        "自然景观": ["nature", "scenery", "landscape", "travel", "风景", "自然"],
-        "食物": ["food", "cooking", "cake", "fruit", "dessert", "食物", "美食"],
-        "人物": ["people", "person", "human", "portrait", "人物", "肖像"],
-      };
+        const fullPathLower = fullPath.toLowerCase();
+        const CATEGORY_KEYWORDS: Record<string, string[]> = {
+          "静物/物品": ["still_life", "object", "item", "still", "物品", "静物"],
+          "人文景观": ["humanities", "culture", "street", "human", "人文"],
+          "艺术/插画": ["art", "illustration", "painting", "draw", "艺术", "插图", "动漫", "二次元"],
+          "动物": ["animal", "pet", "dog", "cat", "bird", "动物", "宠物"],
+          "建筑": ["architecture", "building", "house", "city", "建筑"],
+          "自然景观": ["nature", "scenery", "landscape", "travel", "风景", "自然"],
+          "人物": ["people", "person", "human", "portrait", "face", "body", "pose", "人物", "肖像", "人像", "写生"],
+          "食物": ["food", "cooking", "cake", "fruit", "dessert", "食物", "美食"],
+        };
 
-      if (!category) {
-        for (const [major, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
-          if (keywords.some(kw => fullPathLower.includes(kw))) {
-            category = major;
-            break;
+        if (!category) {
+          for (const [major, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
+            if (keywords.some(kw => fullPathLower.includes(kw))) {
+              category = major;
+              break;
+            }
           }
         }
-      }
 
-      // 进一步通过 subCategory 反推 category
-      if (!category && subCategory && INITIAL_TAG_MAP[subCategory]) {
-        category = INITIAL_TAG_MAP[subCategory];
-      }
+        if (!category && subCategory && INITIAL_TAG_MAP[subCategory]) {
+          category = INITIAL_TAG_MAP[subCategory];
+        }
 
-      if (!category) category = "其他";
-      if (!difficulty) difficulty = "普通";
-      if (!saturation) saturation = "中";
+        if (!category) category = "其他";
+        if (!difficulty) difficulty = "普通";
+        if (!saturation) saturation = "中";
 
-      return {
-        id: Math.random().toString(36).substr(2, 9),
-        name: baseName,
-        file,
-        fullPath,
-        pieceSize,
-        difficulty,
-        category,
-        subCategory,
-  previewUrl: URL.createObjectURL(file), // Add this line
-        saturation,
-        hasAutoMeta,
-        tags: tags,
-        defaultLayouts: (matchingMeta as any)?.default_layouts
-      };
-    }));
+        return {
+          id: Math.random().toString(36).substr(2, 9),
+          name: baseName,
+          file,
+          fullPath,
+          pieceSize,
+          difficulty,
+          category,
+          subCategory,
+          previewUrl: URL.createObjectURL(file), 
+          saturation,
+          hasAutoMeta,
+          tags: tags,
+          defaultLayouts: (matchingMeta as any)?.default_layouts
+        };
+      }));
+      importedAssets.push(...chunkAssets);
+      setImportProgress(Math.round(((i + chunk.length) / selectedFiles.length) * 100));
+      // Small pause to keep main thread responsive
+      await new Promise(r => setTimeout(r, 10));
+    }
 
     if (detectedStyles.size > 0) {
       setCustomCategories(prev => {
@@ -895,7 +907,7 @@ export default function App() {
     setAssets(prev => {
       // 深度去重：基于文件名和文件大小判断是否为同一张图
       const existingKeys = new Set(prev.map(a => `${a.name}_${a.file.size}`));
-      const trulyNewAssets = newAssets.filter(a => {
+      const trulyNewAssets = importedAssets.filter(a => {
         const key = `${a.name}_${a.file.size}`;
         if (existingKeys.has(key)) return false;
         existingKeys.add(key);
@@ -914,6 +926,8 @@ export default function App() {
       return updatedAssets;
     });
     setPendingBatches(prev => prev.filter(b => b.id !== batch.id));
+    setIsProcessing(false);
+    setImportProgress(0);
   };
 
   useEffect(() => {
@@ -1114,8 +1128,8 @@ export default function App() {
       csvLines.push(",,,,,,");
       
       plan.forEach(item => {
-        // Use the difficulty already calculated in the plan item (which now respects asset metadata)
-        const finalDiff = item.difficulty;
+        // According to user request: 4x4 -> 0, 6x6 -> 1
+        const finalDiff = item.piece_size === 4 ? "0" : item.piece_size === 6 ? "1" : item.difficulty;
         
         // Extract layout ID from defaultLayouts if exists
         const layouts = item.asset.defaultLayouts;
@@ -1181,6 +1195,36 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-brand-cream text-brand-dark font-sans selection:bg-brand-pink selection:text-brand-dark">
+      {/* Processing Overlay */}
+      <AnimatePresence>
+        {isProcessing && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] bg-brand-dark/40 backdrop-blur-md flex items-center justify-center p-6"
+          >
+            <div className="bg-brand-cream p-12 rounded-[3.5rem] border-4 border-brand-red w-full max-w-lg shadow-2xl text-center">
+              <RefreshCw className="w-16 h-16 text-brand-red mx-auto mb-8 animate-spin" />
+              <h3 className="text-3xl font-black mb-4 uppercase italic">正在智能识别并导入...</h3>
+              <p className="text-brand-dark/60 mb-10 font-medium">正在解析图片元数据与JSON关联，请稍候</p>
+              
+              <div className="w-full bg-brand-red/10 h-6 rounded-full overflow-hidden border-2 border-brand-red/20 mb-4">
+                <motion.div 
+                  initial={{ width: 0 }}
+                  animate={{ width: `${importProgress}%` }}
+                  className="h-full bg-brand-red shadow-[0_0_20px_rgba(200,71,55,0.4)]"
+                />
+              </div>
+              <div className="flex justify-between items-center text-sm font-black text-brand-red">
+                <span className="italic">PROGRESS</span>
+                <span>{importProgress}%</span>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* --- Retro Rayo Header --- */}
       <header className="bg-brand-cream/80 backdrop-blur-md border-b-2 border-brand-red/10 px-8 py-5 flex justify-between items-center sticky top-0 z-50">
         <div className="flex items-center gap-4">
@@ -1249,7 +1293,7 @@ export default function App() {
                </div>
 
                <Reorder.Group axis="y" values={plan} onReorder={onPlanOrderChange} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-8">
-                 {plan.map((item) => {
+                 {plan.slice(0, visiblePlanCount).map((item) => {
                    const isSelected = selectedIds.includes(item.id);
                    return (
                      <Reorder.Item 
@@ -1261,7 +1305,7 @@ export default function App() {
                        onClick={() => toggleSelect(item.id)}
                      >
                        <div className="aspect-square rounded-[2rem] bg-brand-cream mb-6 overflow-hidden border-2 border-brand-red/5 relative">
-                          <img src={item.asset.previewUrl} alt="" className="w-full h-full object-contain group-hover:scale-110 transition-transform duration-700" />
+                          <img src={item.asset.previewUrl} alt="" className="w-full h-full object-contain group-hover:scale-110 transition-transform duration-700" loading="lazy" />
                           <div className="absolute top-4 right-4 bg-brand-red text-white px-3 py-1 rounded-xl text-[10px] font-black italic">
                             {item.piece_size}X{item.piece_size}
                           </div>
@@ -1313,6 +1357,17 @@ export default function App() {
                    );
                  })}
                </Reorder.Group>
+
+               {plan.length > visiblePlanCount && (
+                 <div className="flex justify-center pt-8">
+                   <button 
+                     onClick={() => setVisiblePlanCount(prev => prev + 48)}
+                     className="px-12 py-4 bg-brand-red text-white rounded-2xl font-black text-sm uppercase shadow-xl hover:scale-105 transition-all"
+                   >
+                     加载更多关卡 ({plan.length - visiblePlanCount} 剩余)
+                   </button>
+                 </div>
+               )}
             </motion.div>
           )}
           {activeTab === 'upload' && (
@@ -1622,18 +1677,18 @@ export default function App() {
                 <div className="bg-white p-10 rounded-[3rem] border-2 border-brand-red/5 shadow-sm overflow-hidden">
                   <div className="flex justify-between items-center mb-10 border-b-2 border-brand-red/5 pb-8">
                     <div>
-                      <h3 className="font-serif font-black text-3xl italic text-brand-red uppercase tracking-tight flex items-center gap-4">
+                      <h3 className="font-serif font-black text-6xl italic text-brand-red uppercase tracking-tight flex items-center gap-6">
                         素材库核对矩阵
-                        <span className="text-[10px] font-black bg-brand-red text-white px-3 py-1 rounded-full not-italic tracking-widest">{assets.length} UNITS</span>
+                        <span className="text-sm font-black bg-brand-red text-white px-5 py-2 rounded-full not-italic tracking-widest">{assets.length} UNITS</span>
                       </h3>
-                      <div className="flex flex-wrap gap-x-4 gap-y-2 mt-2">
+                      <div className="flex flex-wrap gap-x-6 gap-y-3 mt-6">
                         {Object.keys(CATEGORY_MAP).map(cat => {
                           const count = assets.filter(a => a.category === cat).length;
                           if (count === 0) return null;
                           return (
-                            <div key={cat} className="flex items-center gap-1.5 bg-brand-red/5 px-2 py-0.5 rounded-lg border border-brand-red/10">
-                              <span className="text-[8px] font-black text-brand-red uppercase tracking-tighter">{cat}</span>
-                              <span className="text-[9px] font-serif font-black italic text-brand-red/40">{count}</span>
+                            <div key={cat} className="flex items-center gap-3 bg-brand-red/5 px-6 py-3 rounded-2xl border-2 border-brand-red/10 shadow-sm transition-all hover:scale-105">
+                              <span className="text-base font-black text-brand-red uppercase tracking-tighter">{cat}</span>
+                              <span className="text-xl font-serif font-black italic text-brand-red/40">{count}</span>
                             </div>
                           );
                         })}
@@ -1669,7 +1724,7 @@ export default function App() {
                           </tr>
                        </thead>
                        <tbody className="text-xs">
-                          {assets.map(a => {
+                          {assets.slice(0, visibleAssetsCount).map(a => {
                             const isSelected = selectedAssetIdsForTagging.includes(a.id);
                             return (
                                <tr 
@@ -1761,6 +1816,16 @@ export default function App() {
                           })}
                        </tbody>
                     </table>
+                    {assets.length > visibleAssetsCount && (
+                      <div className="flex justify-center p-10">
+                        <button 
+                          onClick={() => setVisibleAssetsCount(prev => prev + 50)}
+                          className="px-10 py-4 bg-brand-red text-white rounded-2xl font-black text-xs uppercase shadow-xl hover:scale-105 transition-all italic"
+                        >
+                          加载更多素材 ({assets.length - visibleAssetsCount} 剩余)
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1891,7 +1956,7 @@ export default function App() {
                  {/* Left: Selection Pool */}
                  <div className="col-span-8 bg-white rounded-[3.5rem] border-4 border-brand-red/5 shadow-sm p-8 max-h-[700px] overflow-y-auto custom-scrollbar">
                     <div className="grid grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 content-start">
-                       {assets.map(asset => (
+                       {assets.slice(0, visibleAssetsCount).map(asset => (
                          <div 
                            key={asset.id} 
                            onClick={() => setSelectedAssetIdsForTagging(prev => 
@@ -1916,6 +1981,16 @@ export default function App() {
                          </div>
                        ))}
                     </div>
+                    {assets.length > visibleAssetsCount && (
+                      <div className="flex justify-center pt-8">
+                        <button 
+                          onClick={() => setVisibleAssetsCount(prev => prev + 50)}
+                          className="px-10 py-4 bg-brand-red text-white rounded-2xl font-black text-[10px] uppercase shadow-xl hover:scale-105 transition-all italic"
+                        >
+                          加载更多素材 ({assets.length - visibleAssetsCount} 剩余)
+                        </button>
+                      </div>
+                    )}
                  </div>
 
                  {/* Right: Tagging Controller */}
